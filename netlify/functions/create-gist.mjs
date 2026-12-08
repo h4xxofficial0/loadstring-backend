@@ -75,7 +75,11 @@ export default async function handler(request) {
   }
 
   if (request.method !== "POST") {
-    return json(request, { error: "Method not allowed" }, 405);
+    return json(request, {
+  "ok": true,
+  "service": "Loadstrings Generators",
+  "endpoint": "create-gist"
+    }, 405);
   }
 
   const token = process.env.GITHUB_TOKEN;
