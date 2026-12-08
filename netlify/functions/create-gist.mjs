@@ -1,30 +1,30 @@
-
 const GITHUB_API = "https://api.github.com/gists";
+
+function getAllowedOrigins() {
+  return (process.env.ALLOWED_ORIGIN || "")
+    .split(",")
+    .map(origin => origin.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
 
 function getCorsHeaders(request) {
   const origin = request.headers.get("origin") || "";
-  const configured = (process.env.ALLOWED_ORIGIN || "").trim();
+  const allowedOrigins = getAllowedOrigins();
 
-  const allowedOrigins = configured
-    .split(",")
-    .map(value => value.trim())
-    .filter(Boolean);
-
-  const allowed = allowedOrigins.includes("*")
-    ? "*"
-    : allowedOrigins.includes(origin)
-      ? origin
-      : "";
-
-  return {
-    ...(allowed ? { "Access-Control-Allow-Origin": allowed } : {}),
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Vary": "Origin",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Accept",
-    "Access-Control-Max-Age": "86400",
-    "Vary": "Origin",
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+    "Access-Control-Max-Age": "86400"
   };
+
+  if (origin && allowedOrigins.includes(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+
+  return headers;
 }
 
 function json(request, data, status = 200) {
@@ -34,38 +34,32 @@ function json(request, data, status = 200) {
   });
 }
 
-export default async function handler(request) {
-  const headers = getCorsHeaders(request);
-  const origin = request.headers.get("origin") || "";
-  const allowedOrigin = (process.env.ALLOWED_ORIGIN || "").trim();
-  const allowedOrigins = allowedOrigin.split(",").map(x => x.trim());
+function isOriginAllowed(request) {
+  const origin = request.headers.get("origin");
 
-  // Tolak origin browser yang tidak diizinkan.
-  if (
-    origin &&
-    !allowedOrigins.includes("*") &&
-    !allowedOrigins.includes(origin)
-  ) {
-    return new Response(
-      JSON.stringify({ error: "Origin tidak diizinkan oleh backend CORS" }),
-      {
-        status: 403,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-          "Vary": "Origin"
-        }
-      }
-    );
+  // Request non-browser tanpa Origin tetap diperbolehkan.
+  if (!origin) return true;
+
+  return getAllowedOrigins().includes(origin);
+}
+
+export default async function handler(request) {
+  // Periksa CORS.
+  if (!isOriginAllowed(request)) {
+    return json(request, {
+      error: "Origin tidak diizinkan. Periksa ALLOWED_ORIGIN di Netlify."
+    }, 403);
   }
 
+  // Browser CORS preflight.
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
-      headers
+      headers: getCorsHeaders(request)
     });
   }
 
+  // Health check.
   if (request.method === "GET") {
     return json(request, {
       ok: true,
@@ -74,50 +68,59 @@ export default async function handler(request) {
     });
   }
 
+  // Hanya POST untuk membuat Gist.
   if (request.method !== "POST") {
     return json(request, {
-  "ok": true,
-  "service": "Loadstrings Generators",
-  "endpoint": "create-gist"
+      error: "Method not allowed"
     }, 405);
   }
 
+  // Ambil GitHub token dari environment variable.
   const token = process.env.GITHUB_TOKEN;
 
   if (!token) {
     return json(request, {
-      error: "GITHUB_TOKEN belum diatur di Netlify Environment Variables"
+      error: "GITHUB_TOKEN belum dikonfigurasi di Netlify."
     }, 500);
   }
 
+  // Baca request JSON.
   let body;
 
   try {
     body = await request.json();
   } catch {
-    return json(request, { error: "Request body bukan JSON valid" }, 400);
+    return json(request, {
+      error: "Request body harus berupa JSON yang valid."
+    }, 400);
   }
 
   const script = body?.script;
 
   if (typeof script !== "string" || !script.trim()) {
-    return json(request, { error: "Script kosong atau tidak valid" }, 400);
+    return json(request, {
+      error: "Script Lua tidak boleh kosong."
+    }, 400);
   }
 
-  if (new TextEncoder().encode(script).length > 500000) {
+  // Batas ukuran script: 500 KB.
+  const scriptSize = new TextEncoder().encode(script).length;
+
+  if (scriptSize > 500000) {
     return json(request, {
-      error: "Script terlalu besar. Batas maksimum 500 KB."
+      error: "Script terlalu besar. Maksimal 500 KB."
     }, 413);
   }
 
+  // Buat Secret Gist melalui GitHub API.
   try {
     const githubResponse = await fetch(GITHUB_API, {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${token}`,
         "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
         "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "Loadstrings-Generators"
       },
       body: JSON.stringify({
@@ -131,33 +134,42 @@ export default async function handler(request) {
       })
     });
 
-    const result = await githubResponse.json().catch(() => ({}));
+    let result;
 
-    if (!githubResponse.ok) {
-      const status = githubResponse.status === 401 ||
-        githubResponse.status === 403 ? 502 : 502;
-
+    try {
+      result = await githubResponse.json();
+    } catch {
       return json(request, {
-        error: result.message || `GitHub API error: HTTP ${githubResponse.status}`
-      }, status);
+        error: "GitHub memberikan respons yang tidak valid."
+      }, 502);
     }
 
-    const raw = result.files?.["script.lua"]?.raw_url;
-
-    if (!result.html_url || !raw) {
+    if (!githubResponse.ok) {
       return json(request, {
-        error: "GitHub tidak memberikan URL Gist yang valid"
+        error: "GitHub API error: " +
+          (result.message || `HTTP ${githubResponse.status}`)
+      }, 502);
+    }
+
+    const gistUrl = result.html_url;
+    const rawUrl = result.files?.["script.lua"]?.raw_url;
+
+    if (!gistUrl || !rawUrl) {
+      return json(request, {
+        error: "Gist berhasil diproses tetapi URL tidak ditemukan."
       }, 502);
     }
 
     return json(request, {
       success: true,
-      url: result.html_url,
-      raw
+      url: gistUrl,
+      raw: rawUrl
     });
+
   } catch (error) {
     return json(request, {
-      error: "Gagal menghubungi GitHub: " + error.message
+      error: "Gagal menghubungi GitHub: " +
+        (error.message || "Unknown error")
     }, 502);
   }
 }
